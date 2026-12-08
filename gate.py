@@ -48,7 +48,9 @@ LISTEN_HOST = _env_str("LISTEN_HOST", "127.0.0.1")
 LISTEN_PORT = _env_int("LISTEN_PORT", 8899)
 GATE_TOKEN = _env_str("GATE_TOKEN", "")  # 机器人用的 Bearer 令牌
 RETURN_VALID = _env_int("RETURN_VALID", 5)  # 最终最多返回几条有效链接
-MAX_CHECK = _env_int("MAX_CHECK", 12)  # 最多送检几条
+MAX_CHECK = _env_int("MAX_CHECK", 18)  # 最多送检几条
+CHUNK_SIZE = max(1, _env_int("CHUNK_SIZE", 6))  # 每批送检几条
+TOTAL_BUDGET = float(_env_int("TOTAL_BUDGET", 20))  # 检测总时间预算（秒）
 CHECK_TYPES = {
     t.strip() for t in _env_str("CHECK_TYPES", "quark").split(",") if t.strip()
 }
@@ -77,7 +79,7 @@ def _http(url: str, *, method: str = "GET", body: bytes | None = None,
         return resp.status, resp.read(), dict(resp.headers)
 
 
-def check_links(items: list[dict]) -> dict[str, str] | None:
+def check_links(items: list[dict], timeout: float) -> dict[str, str] | None:
     """返回 {url: state}；失败返回 None。"""
     if not items:
         return {}
@@ -88,7 +90,7 @@ def check_links(items: list[dict]) -> dict[str, str] | None:
             method="POST",
             body=payload,
             headers={"Content-Type": "application/json"},
-            timeout=CHECK_TIMEOUT,
+            timeout=timeout,
         )
     except Exception as exc:  # noqa: BLE001
         log(f"[check] 请求失败: {exc}")
@@ -110,10 +112,16 @@ def check_links(items: list[dict]) -> dict[str, str] | None:
 
 
 def filter_quark(data: dict) -> dict:
-    """把 data.merged_by_type.quark 换成「检测有效」的那几条。"""
+    """把 data.merged_by_type.quark 换成「检测有效」的那几条。
+
+    分批送检：每批 CHUNK_SIZE 条，凑够 RETURN_VALID 条或超过总截止时间就停，
+    所以最坏情况也不会把整批链接全测一遍。
+    """
     merged = data.get("merged_by_type")
     if not isinstance(merged, dict):
         return data
+
+    deadline = time.monotonic() + TOTAL_BUDGET
 
     for dtype in CHECK_TYPES:
         items = merged.get(dtype)
@@ -134,19 +142,36 @@ def filter_quark(data: dict) -> dict:
             if len(candidates) >= MAX_CHECK:
                 break
 
-        states = check_links(
-            [{"disk_type": dtype, "url": it["url"].strip(), "password": it.get("password") or ""}
-             for it in candidates]
-        )
-        if states is None:  # fail-open
+        keep: list[dict] = []
+        checked = 0
+        failed = 0
+        for start in range(0, len(candidates), CHUNK_SIZE):
+            if len(keep) >= RETURN_VALID:
+                break
+            left = deadline - time.monotonic()
+            if left <= 1.0:
+                log(f"[filter] {dtype}: 时间预算用完，停止送检")
+                break
+            chunk = candidates[start:start + CHUNK_SIZE]
+            states = check_links(
+                [{"disk_type": dtype, "url": it["url"].strip(),
+                  "password": it.get("password") or ""} for it in chunk],
+                timeout=min(CHECK_TIMEOUT, left),
+            )
+            if states is None:
+                failed += len(chunk)
+                continue
+            checked += len(chunk)
+            for it in chunk:
+                if states.get(it["url"].strip()) == "ok" and len(keep) < RETURN_VALID:
+                    keep.append(it)
+
+        if failed and not checked:  # 一条都没测成 -> fail-open
             log(f"[filter] 检测不可用，{dtype} 原样返回")
             continue
 
-        keep = [it for it in candidates if states.get(it["url"].strip()) == "ok"]
-        keep = keep[:RETURN_VALID]
-        dropped = len(candidates) - len(keep)
         merged[dtype] = keep
-        log(f"[filter] {dtype}: 送检 {len(candidates)}，有效 {len(keep)}，丢弃 {dropped}")
+        log(f"[filter] {dtype}: 送检 {checked}，有效 {len(keep)}，失败 {failed}")
 
     total = 0
     for v in merged.values():
@@ -164,14 +189,23 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     # ---------- 内部 ----------
-    def _bearer_ok(self) -> bool:
+    def _should_filter(self) -> bool:
+        """判断这次请求要不要过滤。
+
+        * UA 像 python/httpx（QQ 机器人、脚本）-> 过滤
+        * 带匹配的 Bearer 令牌 -> 过滤
+        * 其余（浏览器网页）-> 原样透传
+        """
+        ua = (self.headers.get("User-Agent") or "").lower()
+        if "httpx" in ua or ua.startswith("python"):
+            return True
         authz = self.headers.get("Authorization", "")
-        if not authz.lower().startswith("bearer "):
-            return False
-        token = authz[7:].strip()
-        if not GATE_TOKEN:
-            return bool(token)
-        return token == GATE_TOKEN
+        if authz.lower().startswith("bearer "):
+            token = authz[7:].strip()
+            if not GATE_TOKEN:
+                return bool(token)
+            return token == GATE_TOKEN
+        return False
 
     def _send(self, status: int, body: bytes, ctype: str = "application/json") -> None:
         self.send_response(status)
@@ -200,7 +234,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(502, json.dumps({"code": -1, "message": "upstream unreachable"}).encode())
             return
 
-        if not self._bearer_ok():
+        if not self._should_filter():
             self._send(status, raw)
             return
 
@@ -243,7 +277,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def main() -> None:
     log(f"启动: 监听 {LISTEN_HOST}:{LISTEN_PORT} -> 上游 {UPSTREAM}")
-    log(f"配置: 检测类型={sorted(CHECK_TYPES)} 返回={RETURN_VALID} 最多送检={MAX_CHECK}")
+    log(f"配置: 检测类型={sorted(CHECK_TYPES)} 返回={RETURN_VALID} 最多送检={MAX_CHECK} 每批={CHUNK_SIZE} 预算={TOTAL_BUDGET}s")
     if not GATE_TOKEN:
         log("警告: 未设置 GATE_TOKEN，任何 Bearer 都会走过滤")
     srv = ThreadingHTTPServer((LISTEN_HOST, LISTEN_PORT), Handler)

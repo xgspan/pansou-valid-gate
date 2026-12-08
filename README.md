@@ -26,7 +26,9 @@ PanSou 自己只在网页前端按需检测链接，`/api/search` 返回的是�
 | `LISTEN_PORT` | `8899` | 监听端口 |
 | `GATE_TOKEN` | 空 | 机器人使用的 Bearer 令牌，空则任何 Bearer 都过滤 |
 | `RETURN_VALID` | `5` | 最多返回几条有效链接 |
-| `MAX_CHECK` | `12` | 最多送检几条 |
+| `MAX_CHECK` | `18` | 最多送检几条 |
+| `CHUNK_SIZE` | `6` | 每批送检几条 |
+| `TOTAL_BUDGET` | `20` | 检测总时间预算（秒），用完就停 |
 | `CHECK_TYPES` | `quark` | 需要检测的网盘类型，逗号分隔 |
 | `SEARCH_TIMEOUT` | `30` | 转发搜索的超时（秒） |
 | `CHECK_TIMEOUT` | `20` | 检测请求的超时（秒） |
@@ -45,18 +47,10 @@ python3 gate.py
 
 ```nginx
 location = /api/search {
-    # 带 Bearer 的请求跳过 Basic Auth（由网关自己校验令牌），其余照旧要登录
-    set $gate_auth "PanSou";
-    if ($http_authorization ~* "^Bearer .+") {
-        set $gate_auth "off";
-    }
-    auth_basic $gate_auth;
-    auth_basic_user_file /etc/nginx/.htpasswd;
-
+    # 保持原有的 Basic Auth 不变，只是把后端从 PanSou 换成网关
     proxy_pass http://127.0.0.1:8899;
     proxy_http_version 1.1;
     proxy_set_header Host $host;
-    proxy_set_header Authorization $http_authorization;
     proxy_set_header X-Real-IP $remote_addr;
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     proxy_read_timeout 120s;
