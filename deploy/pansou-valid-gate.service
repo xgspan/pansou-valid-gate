@@ -1,0 +1,18 @@
+[Unit]
+Description=PanSou valid-link gate
+After=network-online.target pansou.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/pansou-valid-gate
+EnvironmentFile=/opt/pansou-valid-gate/gate.env
+ExecStart=/usr/bin/python3 /opt/pansou-valid-gate/gate.py
+Restart=always
+RestartSec=3
+MemoryMax=128M
+LimitNOFILE=4096
+
+[Install]
+WantedBy=multi-user.target

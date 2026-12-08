@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+gate.env
+.env
+nohup.out
